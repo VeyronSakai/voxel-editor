@@ -62,6 +62,8 @@ pub struct VoxelEditorApp {
     grid_resize_dims: [usize; 3],
     /// Working floor Y level for placing blocks in empty space.
     floor_y: i32,
+    /// Last position where a tool action was applied during drag (to avoid duplicates).
+    last_drag_pos: Option<IVec3>,
 }
 
 impl VoxelEditorApp {
@@ -107,6 +109,7 @@ impl VoxelEditorApp {
             grid_resize_open: false,
             grid_resize_dims: [16, 16, 16],
             floor_y: 0,
+            last_drag_pos: None,
         }
     }
 
@@ -118,8 +121,8 @@ impl VoxelEditorApp {
         self.mesh_version += 1;
     }
 
-    /// Place a voxel on the working floor plane at the given ray.
-    fn place_on_floor(&mut self, origin: glam::Vec3, dir: glam::Vec3) {
+    /// Compute the target position on the working floor plane for a ray.
+    fn floor_hit(&self, origin: glam::Vec3, dir: glam::Vec3) -> Option<IVec3> {
         if dir.y.abs() > 1e-6 {
             let plane_y = self.floor_y as f32;
             let t = (plane_y - origin.y) / dir.y;
@@ -128,17 +131,24 @@ impl VoxelEditorApp {
                 let vx = hit_pos.x.floor() as i32;
                 let vz = hit_pos.z.floor() as i32;
                 if self.voxel_data.in_bounds(vx, self.floor_y, vz) {
-                    self.history.record_single(
-                        &mut self.voxel_data,
-                        vx,
-                        self.floor_y,
-                        vz,
-                        self.current_color,
-                    );
-                    self.rebuild_mesh();
+                    return Some(IVec3::new(vx, self.floor_y, vz));
                 }
             }
         }
+        None
+    }
+
+    /// Try to apply a single-voxel tool action at the target position.
+    /// Returns true if the action was applied (to track drag dedup).
+    fn apply_at(&mut self, pos: IVec3, value: u8) -> bool {
+        if Some(pos) == self.last_drag_pos {
+            return false;
+        }
+        self.last_drag_pos = Some(pos);
+        self.history
+            .record_single(&mut self.voxel_data, pos.x, pos.y, pos.z, value);
+        self.rebuild_mesh();
+        true
     }
 
     /// Handle tool action at the given screen position.
@@ -151,39 +161,20 @@ impl VoxelEditorApp {
                 if let Some(hit) = hit {
                     let pos = hit.voxel_pos + hit.normal;
                     if self.voxel_data.in_bounds(pos.x, pos.y, pos.z) {
-                        self.history.record_single(
-                            &mut self.voxel_data,
-                            pos.x,
-                            pos.y,
-                            pos.z,
-                            self.current_color,
-                        );
-                        self.rebuild_mesh();
+                        self.apply_at(pos, self.current_color);
                     }
-                } else {
-                    // Place on working floor plane
-                    self.place_on_floor(origin, dir);
+                } else if let Some(pos) = self.floor_hit(origin, dir) {
+                    self.apply_at(pos, self.current_color);
                 }
             }
             ToolKind::Erase => {
                 if let Some(hit) = hit {
-                    let p = hit.voxel_pos;
-                    self.history
-                        .record_single(&mut self.voxel_data, p.x, p.y, p.z, 0);
-                    self.rebuild_mesh();
+                    self.apply_at(hit.voxel_pos, 0);
                 }
             }
             ToolKind::Paint => {
                 if let Some(hit) = hit {
-                    let p = hit.voxel_pos;
-                    self.history.record_single(
-                        &mut self.voxel_data,
-                        p.x,
-                        p.y,
-                        p.z,
-                        self.current_color,
-                    );
-                    self.rebuild_mesh();
+                    self.apply_at(hit.voxel_pos, self.current_color);
                 }
             }
             ToolKind::Fill => {
@@ -869,16 +860,27 @@ impl VoxelEditorApp {
             }
         }
 
-        // Tool click (left click without modifiers)
-        if viewport_response.clicked_by(egui::PointerButton::Primary)
-            && !ctx.input(|i| i.modifiers.alt || i.modifiers.shift)
-        {
+        // Tool action: click or drag (left button without modifiers)
+        let no_mod = !ctx.input(|i| i.modifiers.alt || i.modifiers.shift);
+        let is_drag_tool = matches!(
+            self.current_tool,
+            ToolKind::Place | ToolKind::Erase | ToolKind::Paint
+        );
+        let clicked = viewport_response.clicked_by(egui::PointerButton::Primary) && no_mod;
+        let dragging =
+            viewport_response.dragged_by(egui::PointerButton::Primary) && no_mod && is_drag_tool;
+        if clicked || dragging {
             if let Some(pos) = viewport_response.interact_pointer_pos() {
                 let local = pos - viewport_rect.min;
                 let ndc_x = local.x / viewport_rect.width();
                 let ndc_y = local.y / viewport_rect.height();
                 self.handle_tool_action(ndc_x, ndc_y);
             }
+        }
+
+        // Reset drag dedup when mouse released
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.last_drag_pos = None;
         }
     }
 }
