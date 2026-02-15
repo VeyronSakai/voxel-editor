@@ -58,6 +58,8 @@ pub struct SharedRenderData {
     pub mesh_version: u64,
     /// Viewport size in pixels.
     pub viewport_size: [u32; 2],
+    /// Whether to show the ground grid.
+    pub show_grid: bool,
 }
 
 impl VoxelRenderResources {
@@ -545,7 +547,7 @@ impl egui_wgpu::CallbackTrait for VoxelRenderCallback {
             }
 
             // Draw grid
-            if resources.grid_index_count > 0 {
+            if resources.grid_index_count > 0 && self.data.show_grid {
                 pass.set_pipeline(&resources.grid_pipeline);
                 pass.set_bind_group(0, &resources.grid_uniform_bind_group, &[]);
                 pass.set_vertex_buffer(0, resources.grid_vertex_buffer.slice(..));

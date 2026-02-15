@@ -52,6 +52,14 @@ pub struct VoxelEditorApp {
     current_file: Option<PathBuf>,
     /// Status message shown temporarily.
     status_message: Option<String>,
+    /// Whether the ground grid is visible.
+    show_grid: bool,
+    /// Hovered voxel position (for cursor highlight).
+    hover_pos: Option<IVec3>,
+    /// Grid resize dialog state.
+    grid_resize_open: bool,
+    /// Grid resize dimensions.
+    grid_resize_dims: [usize; 3],
 }
 
 impl VoxelEditorApp {
@@ -92,6 +100,10 @@ impl VoxelEditorApp {
             hsv_edit: hsv,
             current_file: None,
             status_message: None,
+            show_grid: true,
+            hover_pos: None,
+            grid_resize_open: false,
+            grid_resize_dims: [16, 16, 16],
         }
     }
 
@@ -444,6 +456,56 @@ impl VoxelEditorApp {
                         self.rebuild_mesh();
                         ui.close_menu();
                     }
+                    ui.separator();
+                    if ui.button("Resize Grid...").clicked() {
+                        self.grid_resize_dims = [
+                            self.voxel_data.size_x,
+                            self.voxel_data.size_y,
+                            self.voxel_data.size_z,
+                        ];
+                        self.grid_resize_open = true;
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("View", |ui| {
+                    if ui.checkbox(&mut self.show_grid, "Show Grid").clicked() {
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Reset Camera (Home)").clicked() {
+                        self.camera = OrbitCamera::default();
+                        ui.close_menu();
+                    }
+                    if ui.button("Front View (Num1)").clicked() {
+                        self.camera.azimuth = 0.0;
+                        self.camera.elevation = 0.0;
+                        ui.close_menu();
+                    }
+                    if ui.button("Right View (Num3)").clicked() {
+                        self.camera.azimuth = std::f32::consts::FRAC_PI_2;
+                        self.camera.elevation = 0.0;
+                        ui.close_menu();
+                    }
+                    if ui.button("Top View (Num7)").clicked() {
+                        self.camera.azimuth = 0.0;
+                        self.camera.elevation = std::f32::consts::FRAC_PI_2 - 0.01;
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("Help", |ui| {
+                    ui.label("Voxel Editor v0.1.0");
+                    ui.separator();
+                    ui.label("Controls:");
+                    ui.label("  RMB drag: Rotate");
+                    ui.label("  MMB drag: Pan");
+                    ui.label("  Scroll: Zoom");
+                    ui.label("  LMB: Use tool");
+                    ui.separator();
+                    ui.label("Shortcuts:");
+                    ui.label("  V/E/P/F/I/S: Tools");
+                    ui.label("  Ctrl+Z/Y: Undo/Redo");
+                    ui.label("  Del: Delete selection");
+                    ui.label("  Esc: Clear selection");
                 });
             });
         });
@@ -697,6 +759,23 @@ impl VoxelEditorApp {
             self.export_obj();
         }
 
+        // Camera view shortcuts
+        if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
+            self.camera = OrbitCamera::default();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
+            self.camera.azimuth = 0.0;
+            self.camera.elevation = 0.0;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Num3)) {
+            self.camera.azimuth = std::f32::consts::FRAC_PI_2;
+            self.camera.elevation = 0.0;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Num7)) {
+            self.camera.azimuth = 0.0;
+            self.camera.elevation = std::f32::consts::FRAC_PI_2 - 0.01;
+        }
+
         // Delete key for selection
         if ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
             && self.selection.is_some()
@@ -732,6 +811,30 @@ impl VoxelEditorApp {
             let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.0 {
                 self.camera.zoom(scroll);
+            }
+        }
+
+        // Hover tracking for cursor highlight
+        self.hover_pos = None;
+        if viewport_response.hovered() {
+            if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+                let local = pos - viewport_rect.min;
+                let ndc_x = local.x / viewport_rect.width();
+                let ndc_y = local.y / viewport_rect.height();
+                let (origin, dir) = self.camera.screen_ray(ndc_x, ndc_y);
+                if let Some(hit) = raycast::raycast(origin, dir, &self.voxel_data, 256) {
+                    match self.current_tool {
+                        ToolKind::Place => {
+                            self.hover_pos = Some(hit.voxel_pos + hit.normal);
+                        }
+                        ToolKind::Erase | ToolKind::Paint | ToolKind::Fill | ToolKind::Eyedrop => {
+                            self.hover_pos = Some(hit.voxel_pos);
+                        }
+                        ToolKind::Select => {
+                            self.hover_pos = Some(hit.voxel_pos);
+                        }
+                    }
+                }
             }
         }
 
@@ -779,6 +882,7 @@ impl eframe::App for VoxelEditorApp {
                 indices: self.cached_indices.lock().clone(),
                 mesh_version: self.mesh_version,
                 viewport_size: [vp_width, vp_height],
+                show_grid: self.show_grid,
             });
 
             let callback = egui_wgpu::Callback::new_paint_callback(
@@ -808,21 +912,28 @@ impl eframe::App for VoxelEditorApp {
             ui.painter()
                 .rect_filled(status_rect, 0.0, egui::Color32::from_black_alpha(160));
 
+            let cursor_text = if let Some(pos) = &self.hover_pos {
+                format!("Cursor: ({},{},{})", pos.x, pos.y, pos.z)
+            } else {
+                String::new()
+            };
+
             let status_text = if let Some(msg) = &self.status_message {
                 msg.clone()
-            } else if sel_text.is_empty() {
-                format!(
-                    "Tool: {} | Color: {} | Ctrl+Z: Undo | Ctrl+Shift+Z: Redo",
-                    self.current_tool.name(),
-                    self.current_color,
-                )
             } else {
-                format!(
-                    "Tool: {} | {} | Color: {}",
-                    self.current_tool.name(),
-                    sel_text,
-                    self.current_color,
-                )
+                let mut parts = vec![format!("Tool: {}", self.current_tool.name())];
+                if !sel_text.is_empty() {
+                    parts.push(sel_text);
+                }
+                if !cursor_text.is_empty() {
+                    parts.push(cursor_text);
+                }
+                parts.push(format!("Color: {}", self.current_color));
+                parts.push(format!(
+                    "Grid: {}x{}x{}",
+                    self.voxel_data.size_x, self.voxel_data.size_y, self.voxel_data.size_z
+                ));
+                parts.join(" | ")
             };
 
             ui.painter().text(
@@ -833,6 +944,57 @@ impl eframe::App for VoxelEditorApp {
                 egui::Color32::WHITE,
             );
         });
+
+        // Grid resize dialog
+        if self.grid_resize_open {
+            let mut open = true;
+            egui::Window::new("Resize Grid")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("X:");
+                        ui.add(egui::DragValue::new(&mut self.grid_resize_dims[0]).range(1..=256));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Y:");
+                        ui.add(egui::DragValue::new(&mut self.grid_resize_dims[1]).range(1..=256));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Z:");
+                        ui.add(egui::DragValue::new(&mut self.grid_resize_dims[2]).range(1..=256));
+                    });
+                    ui.separator();
+                    ui.label("Warning: This will clear the current scene!");
+                    if ui.button("Apply").clicked() {
+                        self.voxel_data = VoxelData::new(
+                            self.grid_resize_dims[0],
+                            self.grid_resize_dims[1],
+                            self.grid_resize_dims[2],
+                        );
+                        self.history = History::new(100);
+                        self.selection = None;
+                        self.selection_start = None;
+                        self.rebuild_mesh();
+                        self.grid_resize_open = false;
+                        self.status_message = Some(format!(
+                            "Grid resized to {}x{}x{}",
+                            self.grid_resize_dims[0],
+                            self.grid_resize_dims[1],
+                            self.grid_resize_dims[2]
+                        ));
+                    }
+                });
+            if !open {
+                self.grid_resize_open = false;
+            }
+        }
+
+        // Clear status message on any input
+        if ctx.input(|i| i.pointer.any_click() || i.key_pressed(egui::Key::Escape)) {
+            self.status_message = None;
+        }
 
         ctx.request_repaint();
     }
