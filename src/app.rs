@@ -953,26 +953,50 @@ impl VoxelEditorApp {
             }
         }
 
-        // Tool action: click or drag (left button without modifiers)
+        // Tool action using raw pointer state (avoids egui drag threshold issues on trackpad)
         let no_mod = !ctx.input(|i| i.modifiers.alt || i.modifiers.shift);
         let is_drag_tool = matches!(
             self.current_tool,
             ToolKind::Place | ToolKind::Erase | ToolKind::Paint
         );
-        let clicked = viewport_response.clicked_by(egui::PointerButton::Primary) && no_mod;
-        let dragging =
-            viewport_response.dragged_by(egui::PointerButton::Primary) && no_mod && is_drag_tool;
-        if clicked || dragging {
-            if let Some(pos) = viewport_response.interact_pointer_pos() {
-                let local = pos - viewport_rect.min;
-                let ndc_x = local.x / viewport_rect.width();
-                let ndc_y = local.y / viewport_rect.height();
-                self.handle_tool_action(ndc_x, ndc_y);
+        let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
+
+        if no_mod {
+            // For drag tools: initiate on press (in viewport), continue while held
+            if is_drag_tool {
+                if primary_pressed && viewport_response.hovered() {
+                    // Button just went down inside viewport: start drag
+                    if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                        let local = pos - viewport_rect.min;
+                        let ndc_x = local.x / viewport_rect.width();
+                        let ndc_y = local.y / viewport_rect.height();
+                        self.handle_tool_action(ndc_x, ndc_y);
+                    }
+                } else if primary_down && self.drag_plane.is_some() {
+                    // Button held with active drag plane: continue placing
+                    if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                        let local = pos - viewport_rect.min;
+                        let ndc_x = local.x / viewport_rect.width();
+                        let ndc_y = local.y / viewport_rect.height();
+                        self.handle_tool_action(ndc_x, ndc_y);
+                    }
+                }
+            } else {
+                // Click-only tools (Fill, Eyedrop, Select): use egui click detection
+                if viewport_response.clicked_by(egui::PointerButton::Primary) {
+                    if let Some(pos) = viewport_response.interact_pointer_pos() {
+                        let local = pos - viewport_rect.min;
+                        let ndc_x = local.x / viewport_rect.width();
+                        let ndc_y = local.y / viewport_rect.height();
+                        self.handle_tool_action(ndc_x, ndc_y);
+                    }
+                }
             }
         }
 
         // Reset drag state when mouse released
-        if !ctx.input(|i| i.pointer.primary_down()) {
+        if !primary_down {
             self.last_drag_pos = None;
             self.drag_plane = None;
         }
