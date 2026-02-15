@@ -1,12 +1,24 @@
 use std::sync::Arc;
 
+use egui::mutex::Mutex;
+use glam::IVec3;
+
 use crate::camera::OrbitCamera;
+use crate::history::History;
 use crate::meshing;
 use crate::raycast;
 use crate::renderer::{SharedRenderData, VoxelRenderCallback, VoxelRenderResources};
 use crate::tool::ToolKind;
-use crate::voxel::{Palette, VoxelData};
-use egui::mutex::Mutex;
+use crate::voxel::{Color, Palette, VoxelData};
+
+/// Selection state for the rectangle select tool.
+#[derive(Debug, Clone)]
+struct Selection {
+    /// Minimum corner of the selection box (inclusive).
+    min: IVec3,
+    /// Maximum corner of the selection box (inclusive).
+    max: IVec3,
+}
 
 /// Main application state.
 pub struct VoxelEditorApp {
@@ -26,12 +38,19 @@ pub struct VoxelEditorApp {
     cached_vertices: Arc<Mutex<Vec<crate::meshing::VoxelVertex>>>,
     /// Cached mesh indices.
     cached_indices: Arc<Mutex<Vec<u32>>>,
+    /// Undo/redo history.
+    history: History,
+    /// Current selection (for Select tool).
+    selection: Option<Selection>,
+    /// First corner of selection being dragged.
+    selection_start: Option<IVec3>,
+    /// HSV editor values for the color picker.
+    hsv_edit: (f32, f32, f32),
 }
 
 impl VoxelEditorApp {
     /// Create a new application instance.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Initialize wgpu renderer resources
         let wgpu_render_state = cc.wgpu_render_state.as_ref().expect("wgpu not enabled");
 
         let device = &wgpu_render_state.device;
@@ -48,9 +67,9 @@ impl VoxelEditorApp {
         voxel_data.create_test_scene();
 
         let palette = Palette::default();
-
-        // Build initial mesh
         let (vertices, indices) = meshing::build_mesh(&voxel_data, &palette);
+
+        let hsv = palette.colors[1].to_hsv();
 
         Self {
             camera: OrbitCamera::default(),
@@ -61,6 +80,10 @@ impl VoxelEditorApp {
             mesh_version: 1,
             cached_vertices: Arc::new(Mutex::new(vertices)),
             cached_indices: Arc::new(Mutex::new(indices)),
+            history: History::new(100),
+            selection: None,
+            selection_start: None,
+            hsv_edit: hsv,
         }
     }
 
@@ -77,104 +100,372 @@ impl VoxelEditorApp {
         let (origin, dir) = self.camera.screen_ray(ndc_x, ndc_y);
         let hit = raycast::raycast(origin, dir, &self.voxel_data, 256);
 
-        if let Some(hit) = hit {
-            match self.current_tool {
-                ToolKind::Place => {
+        match self.current_tool {
+            ToolKind::Place => {
+                if let Some(hit) = hit {
                     let pos = hit.voxel_pos + hit.normal;
                     if self.voxel_data.in_bounds(pos.x, pos.y, pos.z) {
-                        self.voxel_data.set(pos.x, pos.y, pos.z, self.current_color);
+                        self.history.record_single(
+                            &mut self.voxel_data,
+                            pos.x,
+                            pos.y,
+                            pos.z,
+                            self.current_color,
+                        );
                         self.rebuild_mesh();
                     }
+                } else {
+                    // Place on ground plane
+                    if dir.y.abs() > 1e-6 {
+                        let t = -origin.y / dir.y;
+                        if t > 0.0 {
+                            let hit_pos = origin + dir * t;
+                            let vx = hit_pos.x.floor() as i32;
+                            let vz = hit_pos.z.floor() as i32;
+                            if self.voxel_data.in_bounds(vx, 0, vz) {
+                                self.history.record_single(
+                                    &mut self.voxel_data,
+                                    vx,
+                                    0,
+                                    vz,
+                                    self.current_color,
+                                );
+                                self.rebuild_mesh();
+                            }
+                        }
+                    }
                 }
-                ToolKind::Erase => {
-                    self.voxel_data
-                        .set(hit.voxel_pos.x, hit.voxel_pos.y, hit.voxel_pos.z, 0);
+            }
+            ToolKind::Erase => {
+                if let Some(hit) = hit {
+                    let p = hit.voxel_pos;
+                    self.history
+                        .record_single(&mut self.voxel_data, p.x, p.y, p.z, 0);
                     self.rebuild_mesh();
                 }
             }
-        } else if self.current_tool == ToolKind::Place {
-            // If no hit, try placing on the ground plane (Y=0)
-            if dir.y.abs() > 1e-6 {
-                let t = -origin.y / dir.y;
-                if t > 0.0 {
-                    let hit_pos = origin + dir * t;
-                    let vx = hit_pos.x.floor() as i32;
-                    let vz = hit_pos.z.floor() as i32;
-                    if self.voxel_data.in_bounds(vx, 0, vz) {
-                        self.voxel_data.set(vx, 0, vz, self.current_color);
+            ToolKind::Paint => {
+                if let Some(hit) = hit {
+                    let p = hit.voxel_pos;
+                    self.history.record_single(
+                        &mut self.voxel_data,
+                        p.x,
+                        p.y,
+                        p.z,
+                        self.current_color,
+                    );
+                    self.rebuild_mesh();
+                }
+            }
+            ToolKind::Fill => {
+                if let Some(hit) = hit {
+                    let p = hit.voxel_pos;
+                    let old_color = self.voxel_data.get(p.x, p.y, p.z);
+                    if old_color != 0 && old_color != self.current_color {
+                        // Collect changes before applying
+                        let changes = self.collect_flood_fill(p.x, p.y, p.z, self.current_color);
+                        self.history.record_batch(&mut self.voxel_data, changes);
                         self.rebuild_mesh();
+                    }
+                }
+            }
+            ToolKind::Eyedrop => {
+                if let Some(hit) = hit {
+                    let color_idx =
+                        self.voxel_data
+                            .get(hit.voxel_pos.x, hit.voxel_pos.y, hit.voxel_pos.z);
+                    if color_idx != 0 {
+                        self.current_color = color_idx;
+                        self.hsv_edit = self.palette.colors[color_idx as usize].to_hsv();
+                    }
+                }
+            }
+            ToolKind::Select => {
+                if let Some(hit) = hit {
+                    let p = hit.voxel_pos;
+                    if let Some(start) = self.selection_start {
+                        // Second click: complete selection
+                        self.selection = Some(Selection {
+                            min: IVec3::new(start.x.min(p.x), start.y.min(p.y), start.z.min(p.z)),
+                            max: IVec3::new(start.x.max(p.x), start.y.max(p.y), start.z.max(p.z)),
+                        });
+                        self.selection_start = None;
+                    } else {
+                        // First click: start selection
+                        self.selection_start = Some(p);
+                        self.selection = None;
                     }
                 }
             }
         }
     }
 
+    /// Collect flood fill changes without applying them (for undo recording).
+    fn collect_flood_fill(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        new_color: u8,
+    ) -> Vec<(i32, i32, i32, u8, u8)> {
+        let old_color = self.voxel_data.get(x, y, z);
+        if old_color == 0 || old_color == new_color {
+            return vec![];
+        }
+
+        let mut changes = Vec::new();
+        let mut visited =
+            vec![false; self.voxel_data.size_x * self.voxel_data.size_y * self.voxel_data.size_z];
+        let mut stack = vec![(x, y, z)];
+
+        while let Some((cx, cy, cz)) = stack.pop() {
+            if !self.voxel_data.in_bounds(cx, cy, cz) {
+                continue;
+            }
+            let idx = cx as usize
+                + cy as usize * self.voxel_data.size_x
+                + cz as usize * self.voxel_data.size_x * self.voxel_data.size_y;
+            if visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+
+            if self.voxel_data.get(cx, cy, cz) != old_color {
+                continue;
+            }
+
+            changes.push((cx, cy, cz, old_color, new_color));
+
+            stack.push((cx + 1, cy, cz));
+            stack.push((cx - 1, cy, cz));
+            stack.push((cx, cy + 1, cz));
+            stack.push((cx, cy - 1, cz));
+            stack.push((cx, cy, cz + 1));
+            stack.push((cx, cy, cz - 1));
+        }
+
+        changes
+    }
+
+    /// Delete selected voxels.
+    fn delete_selection(&mut self) {
+        if let Some(sel) = &self.selection.clone() {
+            let mut changes = Vec::new();
+            for z in sel.min.z..=sel.max.z {
+                for y in sel.min.y..=sel.max.y {
+                    for x in sel.min.x..=sel.max.x {
+                        let old = self.voxel_data.get(x, y, z);
+                        if old != 0 {
+                            changes.push((x, y, z, old, 0u8));
+                        }
+                    }
+                }
+            }
+            self.history.record_batch(&mut self.voxel_data, changes);
+            self.selection = None;
+            self.rebuild_mesh();
+        }
+    }
+
+    /// Fill selection with current color.
+    fn fill_selection(&mut self) {
+        if let Some(sel) = &self.selection.clone() {
+            let mut changes = Vec::new();
+            for z in sel.min.z..=sel.max.z {
+                for y in sel.min.y..=sel.max.y {
+                    for x in sel.min.x..=sel.max.x {
+                        let old = self.voxel_data.get(x, y, z);
+                        if old != self.current_color {
+                            changes.push((x, y, z, old, self.current_color));
+                        }
+                    }
+                }
+            }
+            self.history.record_batch(&mut self.voxel_data, changes);
+            self.rebuild_mesh();
+        }
+    }
+
     /// Draw the tool sidebar panel.
     fn draw_tool_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("tool_panel")
-            .default_width(140.0)
+            .default_width(160.0)
             .show(ctx, |ui| {
                 ui.heading("Tools");
                 ui.separator();
 
-                for tool in &[ToolKind::Place, ToolKind::Erase] {
+                for tool in ToolKind::ALL {
                     let selected = self.current_tool == *tool;
                     let label = format!("{} ({})", tool.name(), tool.shortcut());
                     if ui.selectable_label(selected, label).clicked() {
                         self.current_tool = *tool;
+                        if *tool != ToolKind::Select {
+                            self.selection_start = None;
+                        }
+                    }
+                }
+
+                // Selection actions
+                if self.selection.is_some() {
+                    ui.separator();
+                    ui.label("Selection");
+                    if ui.button("Delete (Del)").clicked() {
+                        self.delete_selection();
+                    }
+                    if ui.button("Fill with color").clicked() {
+                        self.fill_selection();
+                    }
+                    if ui.button("Clear selection (Esc)").clicked() {
+                        self.selection = None;
+                        self.selection_start = None;
                     }
                 }
 
                 ui.separator();
-                ui.heading("Color");
+
+                // Undo/Redo buttons
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
+                        .clicked()
+                    {
+                        self.history.undo(&mut self.voxel_data);
+                        self.rebuild_mesh();
+                    }
+                    if ui
+                        .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
+                        .clicked()
+                    {
+                        self.history.redo(&mut self.voxel_data);
+                        self.rebuild_mesh();
+                    }
+                });
+
+                ui.separator();
+                ui.heading("Palette");
                 ui.separator();
 
-                // Color grid
-                let colors_per_row = 5;
-                let max_colors = 20;
-                egui::Grid::new("color_grid")
-                    .spacing([2.0, 2.0])
+                // 256-color palette grid (16x16)
+                let colors_per_row = 16;
+                let cell_size = 8.0;
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
                     .show(ui, |ui| {
-                        for i in 1..=max_colors {
-                            let c = self.palette.colors[i];
-                            let color32 = egui::Color32::from_rgb(c.r, c.g, c.b);
-                            let selected = self.current_color == i as u8;
+                        egui::Grid::new("palette_grid")
+                            .spacing([1.0, 1.0])
+                            .show(ui, |ui| {
+                                for i in 1..=255u16 {
+                                    let c = self.palette.colors[i as usize];
+                                    let color32 = egui::Color32::from_rgb(c.r, c.g, c.b);
+                                    let selected = self.current_color == i as u8;
 
-                            let size = if selected { 24.0 } else { 20.0 };
-                            let (rect, response) = ui
-                                .allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+                                    let size = cell_size;
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        egui::vec2(size, size),
+                                        egui::Sense::click(),
+                                    );
 
-                            if response.clicked() {
-                                self.current_color = i as u8;
-                            }
+                                    if response.clicked() {
+                                        self.current_color = i as u8;
+                                        self.hsv_edit = c.to_hsv();
+                                    }
 
-                            let rounding = if selected { 4.0 } else { 2.0 };
-                            ui.painter().rect_filled(rect, rounding, color32);
+                                    ui.painter().rect_filled(rect, 0.0, color32);
 
-                            if selected {
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    rounding,
-                                    egui::Stroke::new(2.0, egui::Color32::WHITE),
-                                    egui::StrokeKind::Outside,
-                                );
-                            }
+                                    if selected {
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            0.0,
+                                            egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                            egui::StrokeKind::Outside,
+                                        );
+                                    }
 
-                            if (i) % colors_per_row == 0 {
-                                ui.end_row();
-                            }
-                        }
+                                    if (i) % colors_per_row == 0 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
                     });
 
                 ui.separator();
 
-                // Show current color preview
+                // Current color preview
                 let c = self.palette.colors[self.current_color as usize];
                 let preview_color = egui::Color32::from_rgb(c.r, c.g, c.b);
                 let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(60.0, 30.0), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(60.0, 24.0), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 4.0, preview_color);
                 ui.label(format!("Index: {}", self.current_color));
+
+                ui.separator();
+
+                // HSV color picker
+                ui.label("HSV Color Editor");
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("H:");
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.hsv_edit.0)
+                                .range(0.0..=360.0)
+                                .speed(1.0),
+                        )
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("S:");
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.hsv_edit.1)
+                                .range(0.0..=1.0)
+                                .speed(0.01),
+                        )
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("V:");
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.hsv_edit.2)
+                                .range(0.0..=1.0)
+                                .speed(0.01),
+                        )
+                        .changed();
+                });
+
+                if changed {
+                    let new_color =
+                        Color::from_hsv(self.hsv_edit.0, self.hsv_edit.1, self.hsv_edit.2);
+                    self.palette.colors[self.current_color as usize] = new_color;
+                    self.rebuild_mesh();
+                }
+
+                // RGB direct edit
+                let c = &mut self.palette.colors[self.current_color as usize];
+                let mut rgb_changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("R:");
+                    rgb_changed |= ui
+                        .add(egui::DragValue::new(&mut c.r).range(0..=255))
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("G:");
+                    rgb_changed |= ui
+                        .add(egui::DragValue::new(&mut c.g).range(0..=255))
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("B:");
+                    rgb_changed |= ui
+                        .add(egui::DragValue::new(&mut c.b).range(0..=255))
+                        .changed();
+                });
+                if rgb_changed {
+                    self.hsv_edit = self.palette.colors[self.current_color as usize].to_hsv();
+                    self.rebuild_mesh();
+                }
 
                 ui.separator();
                 ui.label(format!(
@@ -184,7 +475,7 @@ impl VoxelEditorApp {
             });
     }
 
-    /// Draw the 3D viewport.
+    /// Draw the 3D viewport and handle input.
     fn draw_viewport(
         &mut self,
         ctx: &egui::Context,
@@ -198,8 +489,48 @@ impl VoxelEditorApp {
         if ctx.input(|i| i.key_pressed(egui::Key::E)) {
             self.current_tool = ToolKind::Erase;
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::P)) {
+            self.current_tool = ToolKind::Paint;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::F)) {
+            self.current_tool = ToolKind::Fill;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::I)) {
+            self.current_tool = ToolKind::Eyedrop;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::S) && !i.modifiers.command) {
+            self.current_tool = ToolKind::Select;
+        }
 
-        // Handle camera controls on viewport
+        // Undo/Redo shortcuts
+        let undo =
+            ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z) && !i.modifiers.shift);
+        let redo = ctx.input(|i| {
+            i.modifiers.command
+                && ((i.key_pressed(egui::Key::Z) && i.modifiers.shift)
+                    || i.key_pressed(egui::Key::Y))
+        });
+        if undo && self.history.undo(&mut self.voxel_data) {
+            self.rebuild_mesh();
+        }
+        if redo && self.history.redo(&mut self.voxel_data) {
+            self.rebuild_mesh();
+        }
+
+        // Delete key for selection
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+            && self.selection.is_some()
+        {
+            self.delete_selection();
+        }
+
+        // Escape to clear selection
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.selection = None;
+            self.selection_start = None;
+        }
+
+        // Camera controls
         if viewport_response.dragged_by(egui::PointerButton::Primary)
             && ctx.input(|i| i.modifiers.alt)
         {
@@ -240,15 +571,10 @@ impl VoxelEditorApp {
 
 impl eframe::App for VoxelEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Tool panel
         self.draw_tool_panel(ctx);
 
-        // Central viewport
         egui::CentralPanel::default().show(ctx, |ui| {
-            // Status bar at bottom
             let available = ui.available_rect_before_wrap();
-
-            // Viewport area
             let viewport_rect = available;
             let (response, _painter) =
                 ui.allocate_painter(viewport_rect.size(), egui::Sense::click_and_drag());
@@ -258,15 +584,12 @@ impl eframe::App for VoxelEditorApp {
             let vp_width = (rect.width() * ppp) as u32;
             let vp_height = (rect.height() * ppp) as u32;
 
-            // Update camera aspect ratio
             if vp_height > 0 {
                 self.camera.aspect = vp_width as f32 / vp_height as f32;
             }
 
-            // Handle input
             self.draw_viewport(ctx, &response, rect);
 
-            // Build render data
             let view_proj = self.camera.projection_matrix() * self.camera.view_matrix();
 
             let render_data = Arc::new(SharedRenderData {
@@ -284,6 +607,18 @@ impl eframe::App for VoxelEditorApp {
 
             ui.painter().add(callback);
 
+            // Selection info overlay
+            let sel_text = if let Some(sel) = &self.selection {
+                format!(
+                    "Selection: ({},{},{}) - ({},{},{})",
+                    sel.min.x, sel.min.y, sel.min.z, sel.max.x, sel.max.y, sel.max.z
+                )
+            } else if self.selection_start.is_some() {
+                "Click second corner...".to_string()
+            } else {
+                String::new()
+            };
+
             // Status bar overlay
             let status_rect = egui::Rect::from_min_size(
                 egui::pos2(rect.min.x, rect.max.y - 24.0),
@@ -291,20 +626,31 @@ impl eframe::App for VoxelEditorApp {
             );
             ui.painter()
                 .rect_filled(status_rect, 0.0, egui::Color32::from_black_alpha(160));
+
+            let status_text = if sel_text.is_empty() {
+                format!(
+                    "Tool: {} | Color: {} | Ctrl+Z: Undo | Ctrl+Shift+Z: Redo",
+                    self.current_tool.name(),
+                    self.current_color,
+                )
+            } else {
+                format!(
+                    "Tool: {} | {} | Color: {}",
+                    self.current_tool.name(),
+                    sel_text,
+                    self.current_color,
+                )
+            };
+
             ui.painter().text(
                 status_rect.left_center() + egui::vec2(8.0, 0.0),
                 egui::Align2::LEFT_CENTER,
-                format!(
-                    "Tool: {} | Color: {} | RMB: Rotate | MMB: Pan | Scroll: Zoom",
-                    self.current_tool.name(),
-                    self.current_color,
-                ),
+                status_text,
                 egui::FontId::proportional(12.0),
                 egui::Color32::WHITE,
             );
         });
 
-        // Request repaint for smooth interaction
         ctx.request_repaint();
     }
 }

@@ -26,6 +26,56 @@ impl Color {
             self.a as f32 / 255.0,
         ]
     }
+
+    /// Convert from HSV (h: 0-360, s: 0-1, v: 0-1) to RGB Color.
+    pub fn from_hsv(h: f32, s: f32, v: f32) -> Self {
+        let c = v * s;
+        let h_prime = h / 60.0;
+        let x = c * (1.0 - (h_prime % 2.0 - 1.0).abs());
+        let (r1, g1, b1) = if h_prime < 1.0 {
+            (c, x, 0.0)
+        } else if h_prime < 2.0 {
+            (x, c, 0.0)
+        } else if h_prime < 3.0 {
+            (0.0, c, x)
+        } else if h_prime < 4.0 {
+            (0.0, x, c)
+        } else if h_prime < 5.0 {
+            (x, 0.0, c)
+        } else {
+            (c, 0.0, x)
+        };
+        let m = v - c;
+        Self {
+            r: ((r1 + m) * 255.0) as u8,
+            g: ((g1 + m) * 255.0) as u8,
+            b: ((b1 + m) * 255.0) as u8,
+            a: 255,
+        }
+    }
+
+    /// Convert to HSV (h: 0-360, s: 0-1, v: 0-1).
+    pub fn to_hsv(self) -> (f32, f32, f32) {
+        let r = self.r as f32 / 255.0;
+        let g = self.g as f32 / 255.0;
+        let b = self.b as f32 / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+
+        let h = if delta < 1e-6 {
+            0.0
+        } else if (max - r).abs() < 1e-6 {
+            60.0 * (((g - b) / delta) % 6.0)
+        } else if (max - g).abs() < 1e-6 {
+            60.0 * ((b - r) / delta + 2.0)
+        } else {
+            60.0 * ((r - g) / delta + 4.0)
+        };
+        let h = if h < 0.0 { h + 360.0 } else { h };
+        let s = if max < 1e-6 { 0.0 } else { delta / max };
+        (h, s, max)
+    }
 }
 
 /// 256-color palette.

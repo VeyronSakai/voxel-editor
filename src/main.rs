@@ -1,6 +1,7 @@
 mod app;
 mod camera;
 mod grid_renderer;
+mod history;
 mod meshing;
 mod raycast;
 mod renderer;
