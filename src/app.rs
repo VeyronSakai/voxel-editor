@@ -60,6 +60,8 @@ pub struct VoxelEditorApp {
     grid_resize_open: bool,
     /// Grid resize dimensions.
     grid_resize_dims: [usize; 3],
+    /// Working floor Y level for placing blocks in empty space.
+    floor_y: i32,
 }
 
 impl VoxelEditorApp {
@@ -104,6 +106,7 @@ impl VoxelEditorApp {
             hover_pos: None,
             grid_resize_open: false,
             grid_resize_dims: [16, 16, 16],
+            floor_y: 0,
         }
     }
 
@@ -113,6 +116,29 @@ impl VoxelEditorApp {
         *self.cached_vertices.lock() = vertices;
         *self.cached_indices.lock() = indices;
         self.mesh_version += 1;
+    }
+
+    /// Place a voxel on the working floor plane at the given ray.
+    fn place_on_floor(&mut self, origin: glam::Vec3, dir: glam::Vec3) {
+        if dir.y.abs() > 1e-6 {
+            let plane_y = self.floor_y as f32;
+            let t = (plane_y - origin.y) / dir.y;
+            if t > 0.0 {
+                let hit_pos = origin + dir * t;
+                let vx = hit_pos.x.floor() as i32;
+                let vz = hit_pos.z.floor() as i32;
+                if self.voxel_data.in_bounds(vx, self.floor_y, vz) {
+                    self.history.record_single(
+                        &mut self.voxel_data,
+                        vx,
+                        self.floor_y,
+                        vz,
+                        self.current_color,
+                    );
+                    self.rebuild_mesh();
+                }
+            }
+        }
     }
 
     /// Handle tool action at the given screen position.
@@ -135,25 +161,8 @@ impl VoxelEditorApp {
                         self.rebuild_mesh();
                     }
                 } else {
-                    // Place on ground plane
-                    if dir.y.abs() > 1e-6 {
-                        let t = -origin.y / dir.y;
-                        if t > 0.0 {
-                            let hit_pos = origin + dir * t;
-                            let vx = hit_pos.x.floor() as i32;
-                            let vz = hit_pos.z.floor() as i32;
-                            if self.voxel_data.in_bounds(vx, 0, vz) {
-                                self.history.record_single(
-                                    &mut self.voxel_data,
-                                    vx,
-                                    0,
-                                    vz,
-                                    self.current_color,
-                                );
-                                self.rebuild_mesh();
-                            }
-                        }
-                    }
+                    // Place on working floor plane
+                    self.place_on_floor(origin, dir);
                 }
             }
             ToolKind::Erase => {
@@ -530,6 +539,16 @@ impl VoxelEditorApp {
                     }
                 }
 
+                // Working floor level
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Floor Y:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.floor_y)
+                            .range(0..=(self.voxel_data.size_y as i32 - 1)),
+                    );
+                });
+
                 // Selection actions
                 if self.selection.is_some() {
                     ui.separator();
@@ -832,6 +851,18 @@ impl VoxelEditorApp {
                         }
                         ToolKind::Select => {
                             self.hover_pos = Some(hit.voxel_pos);
+                        }
+                    }
+                } else if self.current_tool == ToolKind::Place && dir.y.abs() > 1e-6 {
+                    // Show hover on the working floor plane
+                    let plane_y = self.floor_y as f32;
+                    let t = (plane_y - origin.y) / dir.y;
+                    if t > 0.0 {
+                        let hit_pos = origin + dir * t;
+                        let vx = hit_pos.x.floor() as i32;
+                        let vz = hit_pos.z.floor() as i32;
+                        if self.voxel_data.in_bounds(vx, self.floor_y, vz) {
+                            self.hover_pos = Some(IVec3::new(vx, self.floor_y, vz));
                         }
                     }
                 }
