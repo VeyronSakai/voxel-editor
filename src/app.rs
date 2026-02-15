@@ -1,9 +1,11 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::mutex::Mutex;
 use glam::IVec3;
 
 use crate::camera::OrbitCamera;
+use crate::file_io;
 use crate::history::History;
 use crate::meshing;
 use crate::raycast;
@@ -46,6 +48,10 @@ pub struct VoxelEditorApp {
     selection_start: Option<IVec3>,
     /// HSV editor values for the color picker.
     hsv_edit: (f32, f32, f32),
+    /// Current file path (for Save).
+    current_file: Option<PathBuf>,
+    /// Status message shown temporarily.
+    status_message: Option<String>,
 }
 
 impl VoxelEditorApp {
@@ -84,6 +90,8 @@ impl VoxelEditorApp {
             selection: None,
             selection_start: None,
             hsv_edit: hsv,
+            current_file: None,
+            status_message: None,
         }
     }
 
@@ -284,6 +292,161 @@ impl VoxelEditorApp {
             self.history.record_batch(&mut self.voxel_data, changes);
             self.rebuild_mesh();
         }
+    }
+
+    /// Create a new empty scene.
+    fn new_scene(&mut self) {
+        self.voxel_data = VoxelData::new(16, 16, 16);
+        self.palette = Palette::default();
+        self.history = History::new(100);
+        self.current_file = None;
+        self.selection = None;
+        self.selection_start = None;
+        self.rebuild_mesh();
+        self.status_message = Some("New scene created".to_string());
+    }
+
+    /// Open a file (auto-detect format).
+    fn open_file(&mut self) {
+        let file = rfd::FileDialog::new()
+            .add_filter("All Supported", &["vox", "vxp"])
+            .add_filter("MagicaVoxel", &["vox"])
+            .add_filter("Project", &["vxp"])
+            .pick_file();
+
+        if let Some(path) = file {
+            let result = match path.extension().and_then(|e| e.to_str()) {
+                Some("vox") => file_io::load_vox(&path),
+                Some("vxp") => file_io::load_project(&path),
+                _ => Err(anyhow::anyhow!("Unsupported file format")),
+            };
+            match result {
+                Ok((voxel_data, palette)) => {
+                    self.voxel_data = voxel_data;
+                    self.palette = palette;
+                    self.history = History::new(100);
+                    self.current_file = Some(path.clone());
+                    self.selection = None;
+                    self.selection_start = None;
+                    self.hsv_edit = self.palette.colors[self.current_color as usize].to_hsv();
+                    self.rebuild_mesh();
+                    self.status_message = Some(format!("Opened: {}", path.display()));
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("Error: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Save to current file, or Save As if no file set.
+    fn save_file(&mut self) {
+        if let Some(path) = &self.current_file.clone() {
+            self.save_to_path(path);
+        } else {
+            self.save_file_as();
+        }
+    }
+
+    /// Save As dialog.
+    fn save_file_as(&mut self) {
+        let file = rfd::FileDialog::new()
+            .add_filter("MagicaVoxel", &["vox"])
+            .add_filter("Project", &["vxp"])
+            .save_file();
+
+        if let Some(path) = file {
+            self.current_file = Some(path.clone());
+            self.save_to_path(&path);
+        }
+    }
+
+    /// Save to a specific path.
+    fn save_to_path(&mut self, path: &Path) {
+        let result = match path.extension().and_then(|e| e.to_str()) {
+            Some("vox") => file_io::save_vox(path, &self.voxel_data, &self.palette),
+            Some("vxp") => file_io::save_project(path, &self.voxel_data, &self.palette),
+            _ => file_io::save_vox(path, &self.voxel_data, &self.palette),
+        };
+        match result {
+            Ok(()) => {
+                self.status_message = Some(format!("Saved: {}", path.display()));
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Save error: {e}"));
+            }
+        }
+    }
+
+    /// Export as OBJ.
+    fn export_obj(&mut self) {
+        let file = rfd::FileDialog::new()
+            .add_filter("Wavefront OBJ", &["obj"])
+            .save_file();
+
+        if let Some(path) = file {
+            match file_io::export_obj(&path, &self.voxel_data, &self.palette) {
+                Ok(()) => {
+                    self.status_message = Some(format!("Exported: {}", path.display()));
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("Export error: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Draw the menu bar.
+    fn draw_menu_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+            egui::menu::bar(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("New (Ctrl+N)").clicked() {
+                        self.new_scene();
+                        ui.close_menu();
+                    }
+                    if ui.button("Open (Ctrl+O)").clicked() {
+                        self.open_file();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Save (Ctrl+S)").clicked() {
+                        self.save_file();
+                        ui.close_menu();
+                    }
+                    if ui.button("Save As (Ctrl+Shift+S)").clicked() {
+                        self.save_file_as();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Export OBJ (Ctrl+E)").clicked() {
+                        self.export_obj();
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("Edit", |ui| {
+                    if ui
+                        .add_enabled(self.history.can_undo(), egui::Button::new("Undo (Ctrl+Z)"))
+                        .clicked()
+                    {
+                        self.history.undo(&mut self.voxel_data);
+                        self.rebuild_mesh();
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.history.can_redo(),
+                            egui::Button::new("Redo (Ctrl+Shift+Z)"),
+                        )
+                        .clicked()
+                    {
+                        self.history.redo(&mut self.voxel_data);
+                        self.rebuild_mesh();
+                        ui.close_menu();
+                    }
+                });
+            });
+        });
     }
 
     /// Draw the tool sidebar panel.
@@ -517,6 +680,23 @@ impl VoxelEditorApp {
             self.rebuild_mesh();
         }
 
+        // File shortcuts
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N)) {
+            self.new_scene();
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
+            self.open_file();
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S) && !i.modifiers.shift) {
+            self.save_file();
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S) && i.modifiers.shift) {
+            self.save_file_as();
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::E)) {
+            self.export_obj();
+        }
+
         // Delete key for selection
         if ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
             && self.selection.is_some()
@@ -571,6 +751,7 @@ impl VoxelEditorApp {
 
 impl eframe::App for VoxelEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.draw_menu_bar(ctx);
         self.draw_tool_panel(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -627,7 +808,9 @@ impl eframe::App for VoxelEditorApp {
             ui.painter()
                 .rect_filled(status_rect, 0.0, egui::Color32::from_black_alpha(160));
 
-            let status_text = if sel_text.is_empty() {
+            let status_text = if let Some(msg) = &self.status_message {
+                msg.clone()
+            } else if sel_text.is_empty() {
                 format!(
                     "Tool: {} | Color: {} | Ctrl+Z: Undo | Ctrl+Shift+Z: Redo",
                     self.current_tool.name(),

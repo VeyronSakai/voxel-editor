@@ -1,5 +1,6 @@
 mod app;
 mod camera;
+mod file_io;
 mod grid_renderer;
 mod history;
 mod meshing;
