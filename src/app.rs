@@ -13,6 +13,39 @@ use crate::renderer::{SharedRenderData, VoxelRenderCallback, VoxelRenderResource
 use crate::tool::ToolKind;
 use crate::voxel::{Color, Palette, VoxelData};
 
+/// A plane locked during drag for placing/erasing blocks along a surface.
+#[derive(Debug, Clone, Copy)]
+struct DragPlane {
+    /// Which axis is fixed (0=X, 1=Y, 2=Z).
+    axis: usize,
+    /// The fixed coordinate value on that axis.
+    level: f32,
+}
+
+impl DragPlane {
+    /// Intersect a ray with this plane, returning the voxel grid position.
+    fn hit(&self, origin: glam::Vec3, dir: glam::Vec3) -> Option<IVec3> {
+        let origin_arr = [origin.x, origin.y, origin.z];
+        let dir_arr = [dir.x, dir.y, dir.z];
+        if dir_arr[self.axis].abs() < 1e-6 {
+            return None;
+        }
+        let t = (self.level - origin_arr[self.axis]) / dir_arr[self.axis];
+        if t <= 0.0 {
+            return None;
+        }
+        let hit_pos = origin + dir * t;
+        // The fixed axis snaps to self.level, other axes floor normally
+        let mut voxel = [
+            hit_pos.x.floor() as i32,
+            hit_pos.y.floor() as i32,
+            hit_pos.z.floor() as i32,
+        ];
+        voxel[self.axis] = self.level.floor() as i32;
+        Some(IVec3::new(voxel[0], voxel[1], voxel[2]))
+    }
+}
+
 /// Selection state for the rectangle select tool.
 #[derive(Debug, Clone)]
 struct Selection {
@@ -64,6 +97,8 @@ pub struct VoxelEditorApp {
     floor_y: i32,
     /// Last position where a tool action was applied during drag (to avoid duplicates).
     last_drag_pos: Option<IVec3>,
+    /// Locked drag plane for continuous placement along a surface.
+    drag_plane: Option<DragPlane>,
 }
 
 impl VoxelEditorApp {
@@ -110,6 +145,7 @@ impl VoxelEditorApp {
             grid_resize_dims: [16, 16, 16],
             floor_y: 0,
             last_drag_pos: None,
+            drag_plane: None,
         }
     }
 
@@ -151,38 +187,95 @@ impl VoxelEditorApp {
         true
     }
 
+    /// Compute the drag plane from a hit normal and a target voxel position.
+    fn plane_from_hit(pos: IVec3, normal: IVec3) -> DragPlane {
+        // The axis is whichever component of the normal is non-zero
+        let axis = if normal.x != 0 {
+            0
+        } else if normal.y != 0 {
+            1
+        } else {
+            2
+        };
+        let level = [pos.x as f32, pos.y as f32, pos.z as f32][axis];
+        DragPlane { axis, level }
+    }
+
     /// Handle tool action at the given screen position.
     fn handle_tool_action(&mut self, ndc_x: f32, ndc_y: f32) {
         let (origin, dir) = self.camera.screen_ray(ndc_x, ndc_y);
-        let hit = raycast::raycast(origin, dir, &self.voxel_data, 256);
 
         match self.current_tool {
             ToolKind::Place => {
+                // If we already have a drag plane, use it for continuous placement
+                if let Some(plane) = self.drag_plane {
+                    if let Some(pos) = plane.hit(origin, dir) {
+                        if self.voxel_data.in_bounds(pos.x, pos.y, pos.z) {
+                            self.apply_at(pos, self.current_color);
+                        }
+                    }
+                    return;
+                }
+                // First click: raycast to find surface, then lock plane
+                let hit = raycast::raycast(origin, dir, &self.voxel_data, 256);
                 if let Some(hit) = hit {
                     let pos = hit.voxel_pos + hit.normal;
                     if self.voxel_data.in_bounds(pos.x, pos.y, pos.z) {
+                        self.drag_plane = Some(Self::plane_from_hit(pos, hit.normal));
                         self.apply_at(pos, self.current_color);
                     }
                 } else if let Some(pos) = self.floor_hit(origin, dir) {
+                    // Floor placement: lock to Y plane at floor_y
+                    self.drag_plane = Some(DragPlane {
+                        axis: 1,
+                        level: self.floor_y as f32,
+                    });
                     self.apply_at(pos, self.current_color);
                 }
             }
             ToolKind::Erase => {
+                // If we already have a drag plane, use it for continuous erasing
+                if let Some(plane) = self.drag_plane {
+                    if let Some(pos) = plane.hit(origin, dir) {
+                        if self.voxel_data.in_bounds(pos.x, pos.y, pos.z)
+                            && self.voxel_data.get(pos.x, pos.y, pos.z) != 0
+                        {
+                            self.apply_at(pos, 0);
+                        }
+                    }
+                    return;
+                }
+                let hit = raycast::raycast(origin, dir, &self.voxel_data, 256);
                 if let Some(hit) = hit {
+                    // Lock to the plane of the erased voxel surface
+                    self.drag_plane = Some(Self::plane_from_hit(hit.voxel_pos, hit.normal));
                     self.apply_at(hit.voxel_pos, 0);
                 }
             }
             ToolKind::Paint => {
+                // If we already have a drag plane, use it for continuous painting
+                if let Some(plane) = self.drag_plane {
+                    if let Some(pos) = plane.hit(origin, dir) {
+                        if self.voxel_data.in_bounds(pos.x, pos.y, pos.z)
+                            && self.voxel_data.get(pos.x, pos.y, pos.z) != 0
+                        {
+                            self.apply_at(pos, self.current_color);
+                        }
+                    }
+                    return;
+                }
+                let hit = raycast::raycast(origin, dir, &self.voxel_data, 256);
                 if let Some(hit) = hit {
+                    self.drag_plane = Some(Self::plane_from_hit(hit.voxel_pos, hit.normal));
                     self.apply_at(hit.voxel_pos, self.current_color);
                 }
             }
             ToolKind::Fill => {
+                let hit = raycast::raycast(origin, dir, &self.voxel_data, 256);
                 if let Some(hit) = hit {
                     let p = hit.voxel_pos;
                     let old_color = self.voxel_data.get(p.x, p.y, p.z);
                     if old_color != 0 && old_color != self.current_color {
-                        // Collect changes before applying
                         let changes = self.collect_flood_fill(p.x, p.y, p.z, self.current_color);
                         self.history.record_batch(&mut self.voxel_data, changes);
                         self.rebuild_mesh();
@@ -190,6 +283,7 @@ impl VoxelEditorApp {
                 }
             }
             ToolKind::Eyedrop => {
+                let hit = raycast::raycast(origin, dir, &self.voxel_data, 256);
                 if let Some(hit) = hit {
                     let color_idx =
                         self.voxel_data
@@ -201,17 +295,16 @@ impl VoxelEditorApp {
                 }
             }
             ToolKind::Select => {
+                let hit = raycast::raycast(origin, dir, &self.voxel_data, 256);
                 if let Some(hit) = hit {
                     let p = hit.voxel_pos;
                     if let Some(start) = self.selection_start {
-                        // Second click: complete selection
                         self.selection = Some(Selection {
                             min: IVec3::new(start.x.min(p.x), start.y.min(p.y), start.z.min(p.z)),
                             max: IVec3::new(start.x.max(p.x), start.y.max(p.y), start.z.max(p.z)),
                         });
                         self.selection_start = None;
                     } else {
-                        // First click: start selection
                         self.selection_start = Some(p);
                         self.selection = None;
                     }
@@ -878,9 +971,10 @@ impl VoxelEditorApp {
             }
         }
 
-        // Reset drag dedup when mouse released
+        // Reset drag state when mouse released
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.last_drag_pos = None;
+            self.drag_plane = None;
         }
     }
 }
